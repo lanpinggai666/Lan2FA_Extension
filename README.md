@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icons/brand.svg" width="96" height="96" alt="Lan2FA Logo" />
+  <img src="icons/icon-128.png" width="96" height="96" alt="Lan2FA Logo" />
 
 
 # Lan2FA_Web
