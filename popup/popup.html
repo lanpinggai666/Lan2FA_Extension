@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lan2FA</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Fluent Title / Action Bar -->
+    <header class="topbar" id="topbar">
+      <div class="brand" title="Lan2FA">
+        <img src="../assets/logo.svg" alt="Lan2FA" class="brand-logo" width="22" height="22">
+      </div>
+
+      <div class="search-wrap" id="searchWrap">
+        <svg class="search-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path fill="currentColor" d="M6.5 1a5.5 5.5 0 1 0 3.38 9.84l3.64 3.64a.75.75 0 1 0 1.06-1.06l-3.64-3.64A5.5 5.5 0 0 0 6.5 1Zm-4 5.5a4 4 0 1 1 8 0 4 4 0 0 1-8 0Z"/>
+        </svg>
+        <input id="searchInput" type="search" class="search-input" placeholder="搜索 (Ctrl+F)" autocomplete="off" spellcheck="false">
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnPrivacy" type="button" class="icon-btn" title="切换隐私隐藏模式" aria-label="切换隐私隐藏模式">
+          <svg id="iconPrivacyEye" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path fill="currentColor" d="M10 4.5C5.9 4.5 2.54 7.05 1.38 10c1.16 2.95 4.52 5.5 8.62 5.5s7.46-2.55 8.62-5.5C17.46 7.05 14.1 4.5 10 4.5Zm0 8.5a3 3 0 1 1 0-6 3 3 0 0 1 0 6Zm0-4.8a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z"/>
+          </svg>
+        </button>
+
+        <button id="btnScanQr" type="button" class="icon-btn" title="识别当前页二维码" aria-label="识别当前页二维码">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path fill="currentColor" d="M3 3.75A.75.75 0 0 1 3.75 3h3a.75.75 0 0 1 0 1.5H4.5v2.25a.75.75 0 0 1-1.5 0v-3Zm10.25-.75a.75.75 0 0 0 0 1.5h2.25v2.25a.75.75 0 0 0 1.5 0v-3a.75.75 0 0 0-.75-.75h-3ZM4.5 13.25a.75.75 0 0 0-1.5 0v3c0 .41.34.75.75.75h3a.75.75 0 0 0 0-1.5H4.5v-2.25Zm12.5 0a.75.75 0 0 0-1.5 0v2.25h-2.25a.75.75 0 0 0 0 1.5h3a.75.75 0 0 0 .75-.75v-3ZM6 6.75C6 6.34 6.34 6 6.75 6h2.5c.41 0 .75.34.75.75v2.5a.75.75 0 0 1-.75.75h-2.5A.75.75 0 0 1 6 9.25v-2.5Zm1.5.75v1h1v-1h-1Zm3.25-1.5a.75.75 0 0 0-.75.75v2.5c0 .41.34.75.75.75h2.5a.75.75 0 0 0 .75-.75v-2.5a.75.75 0 0 0-.75-.75h-2.5Zm.75 1.5h1v1h-1v-1ZM6 11.75c0-.41.34-.75.75-.75h2.5c.41 0 .75.34.75.75v2.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1-.75-.75v-2.5Zm1.5.75v1h1v-1h-1Zm3.25-.75a.75.75 0 0 1 .75-.75h1a.75.75 0 0 1 0 1.5h-.25v.25a.75.75 0 0 1-1.5 0v-1Zm2.5 1.5a.75.75 0 0 1 .75.75v.25a.75.75 0 0 1-1.5 0V14a.75.75 0 0 1 .75-.75Zm-2 1a.75.75 0 0 1 .75.75.75.75 0 0 1-1.5 0 .75.75 0 0 1 .75-.75Z"/>
+          </svg>
+        </button>
+
+        <button id="btnLockNow" type="button" class="icon-btn hidden" title="立即锁定" aria-label="立即锁定">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path fill="currentColor" d="M6.5 8V6.5a3.5 3.5 0 1 1 7 0V8h.75A1.75 1.75 0 0 1 16 9.75v6.5A1.75 1.75 0 0 1 14.25 18h-8.5A1.75 1.75 0 0 1 4 16.25v-6.5C4 8.78 4.78 8 5.75 8h.75Zm1.5 0h4V6.5a2 2 0 1 0-4 0V8Zm2 4a1 1 0 0 0-.75 1.66v1.09a.75.75 0 0 0 1.5 0v-1.09A1 1 0 0 0 10 12Z"/>
+          </svg>
+        </button>
+
+        <button id="btnSidePanel" type="button" class="icon-btn" title="在侧边栏打开" aria-label="在侧边栏打开">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path fill="currentColor" d="M3.75 4A1.75 1.75 0 0 0 2 5.75v8.5C2 15.22 2.78 16 3.75 16h12.5A1.75 1.75 0 0 0 18 14.25v-8.5A1.75 1.75 0 0 0 16.25 4H3.75Zm-.25 1.75c0-.14.11-.25.25-.25H12v9H3.75a.25.25 0 0 1-.25-.25v-8.5Zm10 8.75v-9h2.75c.14 0 .25.11.25.25v8.5a.25.25 0 0 1-.25.25H13.5Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Content -->
+    <main class="main-content" id="mainContent">
+      <!-- Lock Screen View -->
+      <section id="viewLock" class="view view-lock hidden">
+        <div class="lock-card">
+          <img src="../assets/logo.svg" alt="Lan2FA" width="48" height="48" class="lock-logo">
+          <h1 class="lock-title">Lan2FA 已锁定</h1>
+          <form id="unlockForm" class="stack-gap">
+            <input id="unlockPassword" type="password" class="fluent-input" placeholder="应用锁密码" autocomplete="current-password" required>
+            <div id="unlockError" class="field-error hidden"></div>
+            <button type="submit" class="fluent-btn primary full-width">解锁</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- All / Favorites Vault View -->
+      <section id="viewVault" class="view hidden">
+        <div class="section-toolbar">
+          <div class="section-heading" id="vaultHeading">全部验证码</div>
+          <div class="toolbar-right">
+            <button id="btnAddManual" type="button" class="fluent-btn primary compact">+ 添加</button>
+          </div>
+        </div>
+        <div id="vaultListContainer" class="vault-list"></div>
+      </section>
+
+      <!-- Cloud Sync View -->
+      <section id="viewSync" class="view hidden"></section>
+
+      <!-- Settings View -->
+      <section id="viewSettings" class="view hidden"></section>
+    </main>
+
+    <!-- Bottom Fluent Navigation Bar -->
+    <nav class="bottom-nav" id="bottomNav" aria-label="主导航">
+      <button type="button" class="nav-item active" data-tab="all">
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+          <path fill="currentColor" d="M10 2.5 3.5 5.4v4.4c0 4.02 2.75 7.56 6.5 8.7 3.75-1.14 6.5-4.68 6.5-8.7V5.4L10 2.5Zm0 1.64 5 2.23v3.43c0 3.24-2.16 6.13-5 7.14-2.84-1.01-5-3.9-5-7.14V6.37l5-2.23Z"/>
+        </svg>
+        <span>全部</span>
+        <span id="navAllBadge" class="nav-badge hidden">0</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="favorites">
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+          <path fill="currentColor" d="M9.1 2.9a1 1 0 0 1 1.8 0l1.94 3.93 4.34.63a1 1 0 0 1 .55 1.7l-3.14 3.06.74 4.32a1 1 0 0 1-1.45 1.05L10 15.55l-3.88 2.04a1 1 0 0 1-1.45-1.05l.74-4.32-3.14-3.06a1 1 0 0 1 .55-1.7l4.34-.63L9.1 2.9Z"/>
+        </svg>
+        <span>收藏</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="sync">
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+          <path fill="currentColor" d="M10 3.5a6.5 6.5 0 0 1 5.66 3.31l.52-1.8a.75.75 0 1 1 1.44.41l-.96 3.36a.75.75 0 0 1-.93.52l-3.36-.96a.75.75 0 1 1 .41-1.44l1.48.42A5 5 0 0 0 5.1 9a.75.75 0 0 1-1.48-.25A6.5 6.5 0 0 1 10 3.5Zm5.64 7.75a.75.75 0 0 1 .74.87A6.5 6.5 0 0 1 4.34 13.2l-.52 1.8a.75.75 0 1 1-1.44-.41l.96-3.36a.75.75 0 0 1 .93-.52l3.36.96a.75.75 0 1 1-.41 1.44l-1.48-.42A5 5 0 0 0 14.9 11a.75.75 0 0 1 .74-.75Z"/>
+        </svg>
+        <span>同步</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="settings">
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+          <path fill="currentColor" d="M11.6 2.38a1.65 1.65 0 0 0-3.2 0l-.16.84a6.47 6.47 0 0 0-1.36.56l-.7-.48a1.65 1.65 0 0 0-2.26 2.26l.48.7c-.24.43-.43.88-.56 1.36l-.84.16a1.65 1.65 0 0 0 0 3.2l.84.16c.13.48.32.93.56 1.36l-.48.7a1.65 1.65 0 0 0 2.26 2.26l.7-.48c.43.24.88.43 1.36.56l.16.84a1.65 1.65 0 0 0 3.2 0l.16-.84c.48-.13.93-.32 1.36-.56l.7.48a1.65 1.65 0 0 0 2.26-2.26l-.48-.7c.24-.43.43-.88.56-1.36l.84-.16a1.65 1.65 0 0 0 0-3.2l-.84-.16a6.47 6.47 0 0 0-.56-1.36l.48-.7a1.65 1.65 0 0 0-2.26-2.26l-.7.48a6.47 6.47 0 0 0-1.36-.56l-.16-.84ZM10 7.25a2.75 2.75 0 1 1 0 5.5 2.75 2.75 0 0 1 0-5.5Z"/>
+        </svg>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <!-- Hidden File Inputs -->
+    <input id="fileImportLanp" type="file" accept=".lanp,application/octet-stream" class="hidden">
+    <input id="fileImportQr" type="file" accept="image/*" class="hidden">
+
+    <!-- Modal Overlay -->
+    <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div id="modalDialog" class="modal-card"></div>
+    </div>
+
+    <!-- Toast Bar -->
+    <div id="toastHost" class="toast-host" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
