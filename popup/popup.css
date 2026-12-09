@@ -699,6 +699,39 @@ html[data-resolved-theme="dark"] .fill-pill-btn:hover {
   color: var(--text-secondary);
 }
 
+.forget-link-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+.view-lock .forget-link-row {
+  justify-content: center;
+  margin-top: 2px;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent-text);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+  background: var(--accent-soft);
+}
+
+.link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* ==================== Cards (Sync & Settings) ==================== */
 
 .fluent-card {

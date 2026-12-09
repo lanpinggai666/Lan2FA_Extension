@@ -24,10 +24,12 @@ import {
   importPbkdf2BaseKey,
   LEGACY_APP_LOCK_KDF_ITERATIONS,
   LEGACY_MIN_PASSWORD_LENGTH,
+  lockModeRank,
   maxLockMode,
   MIN_PASSWORD_LENGTH,
   normalizeLockMode,
   parseVaultBundleJson,
+  sha256Hex,
   verifyAppPassword
 } from '../lib/crypto-lanp.js';
 import { deleteStoredKey, getOrCreateDeviceAesKey, KEY_IDS } from '../lib/key-store.js';
@@ -56,6 +58,7 @@ import {
   resolveServerBaseUrl,
   revokeSession,
   runWebOAuthLogin,
+  shouldApplyRemoteLockReset,
   SYNC_CONFIG,
   SYNC_STATUS,
   syncVault,
@@ -155,11 +158,14 @@ function defaultSettings() {
     passwordHashHex: '',
     passwordKdfIterations: LEGACY_APP_LOCK_KDF_ITERATIONS,
     autoLockMinutes: 5, // 0 = browser session only, 1 / 5 / 15 / 30 = idle minutes
+    localLockSetAt: 0,
+    lastHandledResetAt: 0,
     syncEnabled: false,
     syncProviderMode: 0, // 0 = Official, 1 = SelfHosted
     syncAuthMode: 0, // 0 = OAuth PKCE, 1 = API Key
     syncServerUrl: '',
     syncOAuthClientId: '',
+    syncUserId: 0,
     syncAccountEmail: '',
     syncDeviceId: generateUuidV4(),
     syncAutoEnabled: true,
@@ -167,17 +173,22 @@ function defaultSettings() {
     syncOtherDevicesLockMode: 'none',
     syncLastRevision: 0,
     syncLastTime: 0,
-    syncLastError: ''
+    syncLastError: '',
+    syncAuthRevoked: false,
+    syncAuthRevokedAt: 0,
+    syncHandledResets: {}
   };
 }
 
 function sanitizeSettingsForUi(settings) {
-  return {
+  const sanitized = {
     ...settings,
     passwordSaltHex: '',
     passwordHashHex: '',
     hasAppPassword: Boolean(settings.passwordHashHex)
   };
+  delete sanitized.syncHandledResets;
+  return sanitized;
 }
 
 function isAllowedContentUrl(rawUrl) {
@@ -504,9 +515,97 @@ async function clearSyncCredentials() {
   await purgeLegacyDiskPbkdf2Keys();
 }
 
-async function broadcastVaultStateChanged(locked) {
+async function computeSyncResetScopeKey(settings) {
+  const server = resolveServerBaseUrl(settings);
+  const origin = server.ok ? server.origin : SYNC_CONFIG.OFFICIAL_SERVER_URL;
+  const uid = Math.max(0, Number(settings.syncUserId) || 0);
+  const email = String(settings.syncAccountEmail || '').trim().toLowerCase();
+  const identity = uid > 0 ? `uid:${uid}` : email ? `email:${email}` : `dev:${settings.syncDeviceId || 'default'}`;
+  const rawBytes = new TextEncoder().encode(`${origin}|${identity}`);
+  return (await sha256Hex(rawBytes)).slice(0, 24);
+}
+
+async function getScopedLastHandledResetAt(settings, scopeKey = '') {
+  const key = scopeKey || (await computeSyncResetScopeKey(settings));
+  const map = settings.syncHandledResets && typeof settings.syncHandledResets === 'object'
+    ? settings.syncHandledResets
+    : {};
+  const mapped = Math.max(0, Number(map[key]) || 0);
+  return Math.max(mapped, Math.max(0, Number(settings.lastHandledResetAt) || 0));
+}
+
+async function setScopedLastHandledResetAt(settings, resetAt, scopeKey = '') {
+  const ts = Math.max(0, Number(resetAt) || 0);
+  if (ts <= 0) return;
+  const key = scopeKey || (await computeSyncResetScopeKey(settings));
+  const map = settings.syncHandledResets && typeof settings.syncHandledResets === 'object'
+    ? { ...settings.syncHandledResets }
+    : {};
+  map[key] = Math.max(Number(map[key]) || 0, ts);
+  const entries = Object.entries(map);
+  if (entries.length > 20) {
+    entries.sort((a, b) => Number(b[1]) - Number(a[1]));
+    settings.syncHandledResets = Object.fromEntries(entries.slice(0, 20));
+  } else {
+    settings.syncHandledResets = map;
+  }
+  settings.lastHandledResetAt = Math.max(Number(settings.lastHandledResetAt) || 0, ts);
+}
+
+async function applyRemoteLockResetLocally(settings, cred, {
+  accounts = [],
+  tombstones = [],
+  resetAt = 0,
+  scopeKey = '',
+  persistVault = true
+} = {}) {
+  const wasLockedLocally = Boolean(settings.lockEnabled && settings.passwordHashHex);
+  settings.lockEnabled = false;
+  settings.passwordSaltHex = '';
+  settings.passwordHashHex = '';
+  settings.passwordKdfIterations = APP_LOCK_KDF_ITERATIONS;
+  settings.localLockSetAt = 0;
+  settings.syncRemoteLockMode = 'none';
+  settings.syncOtherDevicesLockMode = 'none';
+  settings.syncAuthRevoked = false;
+  settings.syncAuthRevokedAt = 0;
+  if (resetAt > 0) {
+    await setScopedLastHandledResetAt(settings, resetAt, scopeKey);
+  }
+
+  await chrome.storage.session.remove([
+    SESSION_KEYS.UNLOCKED,
+    SESSION_KEYS.LAST_ACTIVITY,
+    SESSION_KEYS.APP_SECRET,
+    SESSION_KEYS.SYNC_SECRET,
+    SESSION_KEYS.VAULT_CACHE
+  ]);
+  await purgeLegacyDiskPbkdf2Keys();
+  await resetPasswordThrottle();
+
+  if (persistVault) {
+    await saveVault(settings, accounts, tombstones);
+  }
+  if (cred && (cred.accessToken || cred.apiKey || cred.refreshToken || cred.vaultKey)) {
+    await saveSyncCredentials(cred, settings);
+  }
+  await saveSettings(settings);
+  return wasLockedLocally;
+}
+
+async function handleRevokedOAuthError(settings, message = '云同步授权已失效或已在其他端下线，请重新登录') {
+  await clearSyncCredentials();
+  settings.syncEnabled = false;
+  settings.syncAuthRevoked = true;
+  settings.syncAuthRevokedAt = nowUnixSeconds();
+  settings.syncLastError = message;
+  await saveSettings(settings);
+  await broadcastVaultStateChanged(false, { authRevoked: true });
+}
+
+async function broadcastVaultStateChanged(locked, extra = {}) {
   try {
-    await chrome.runtime.sendMessage({ type: 'VAULT_STATE_CHANGED', locked });
+    await chrome.runtime.sendMessage({ type: 'VAULT_STATE_CHANGED', locked, ...extra });
   } catch {
     // No open popup/sidepanel listeners
   }
@@ -615,6 +714,10 @@ async function runSyncInternal(settings, options = {}) {
       : settings.syncOAuthClientId || SYNC_CONFIG.DEFAULT_SELF_HOSTED_CLIENT_ID;
 
   const cachedKey = await getSessionSyncKey(settings);
+  const wasLockedLocally = Boolean(settings.lockEnabled && settings.passwordHashHex);
+  const wasRequiringSyncVerify = Boolean(settings.syncRemoteLockMode !== 'none' && !cachedKey);
+  const scopeKey = await computeSyncResetScopeKey(settings);
+  const lastHandledResetAt = await getScopedLastHandledResetAt(settings, scopeKey);
 
   const res = await syncVault({
     serverBaseUrl: server.url,
@@ -625,6 +728,8 @@ async function runSyncInternal(settings, options = {}) {
     localDeviceLockMode: getLocalDeviceLockMode(settings),
     knownRemoteLockMode: settings.syncRemoteLockMode,
     knownRevision: settings.syncLastRevision,
+    localLockSetAt: Math.max(0, Number(settings.localLockSetAt) || 0),
+    lastHandledResetAt,
     forcePush: Boolean(options.forcePush),
     allowDowngrade: Boolean(options.allowDowngrade),
     cachedSyncKey: cachedKey,
@@ -634,10 +739,61 @@ async function runSyncInternal(settings, options = {}) {
     localTombstones: vault.tombstones
   });
 
+  if (res.status === SYNC_STATUS.AUTH_FAILED && res.httpStatus === 401 && settings.syncAuthMode === 0) {
+    await handleRevokedOAuthError(settings);
+    return { ok: false, ...res, authRevoked: true, errorMessage: settings.syncLastError };
+  }
+
+  if (res.status === SYNC_STATUS.OK) {
+    if (res.lockResetAt > 0) {
+      await setScopedLastHandledResetAt(settings, res.lockResetAt, scopeKey);
+    }
+    if (res.lockResetTriggered) {
+      const resetNotice = Boolean(wasLockedLocally || wasRequiringSyncVerify);
+      await applyRemoteLockResetLocally(settings, cred, {
+        accounts: res.mergedAccounts,
+        tombstones: res.mergedTombstones,
+        resetAt: res.lockResetAt,
+        scopeKey,
+        persistVault: Boolean(wasLockedLocally || res.localChanged)
+      });
+      settings.syncLastRevision = res.newRevision;
+      settings.syncLastTime = nowUnixSeconds();
+      settings.syncLastError = '';
+      await saveSettings(settings);
+      await broadcastVaultStateChanged(false, { lockResetNotice: resetNotice });
+      return { ok: true, ...res, lockResetNotice: resetNotice };
+    }
+
+    if (res.credUpdated) {
+      await saveSyncCredentials(cred, settings);
+    }
+    if (res.remoteLockMode) {
+      settings.syncRemoteLockMode = options.allowDowngrade
+        ? normalizeLockMode(res.remoteLockMode)
+        : maxLockMode(settings.syncRemoteLockMode, res.remoteLockMode);
+    }
+    if (res.otherDevicesLockMode) {
+      settings.syncOtherDevicesLockMode = normalizeLockMode(res.otherDevicesLockMode);
+    }
+    if (res.localChanged) {
+      await saveVault(settings, res.mergedAccounts, res.mergedTombstones);
+    }
+    settings.syncLastRevision = res.newRevision;
+    settings.syncLastTime = nowUnixSeconds();
+    settings.syncAuthRevoked = false;
+    settings.syncAuthRevokedAt = 0;
+    settings.syncLastError = '';
+    await saveSettings(settings);
+    await broadcastVaultStateChanged(false);
+    return { ok: true, ...res };
+  }
+
+  const prevRemoteMode = settings.syncRemoteLockMode;
+  const prevOtherMode = settings.syncOtherDevicesLockMode;
   if (res.credUpdated) {
     await saveSyncCredentials(cred, settings);
   }
-
   if (res.remoteLockMode && res.status !== SYNC_STATUS.LOCK_DOWNGRADE_BLOCKED) {
     settings.syncRemoteLockMode = options.allowDowngrade
       ? normalizeLockMode(res.remoteLockMode)
@@ -647,22 +803,19 @@ async function runSyncInternal(settings, options = {}) {
     settings.syncOtherDevicesLockMode = normalizeLockMode(res.otherDevicesLockMode);
   }
 
-  if (res.status === SYNC_STATUS.OK) {
-    if (res.localChanged) {
-      await saveVault(settings, res.mergedAccounts, res.mergedTombstones);
-    }
-    settings.syncLastRevision = res.newRevision;
-    settings.syncLastTime = nowUnixSeconds();
-    settings.syncLastError = '';
-    await saveSettings(settings);
-    await broadcastVaultStateChanged(false);
-    return { ok: true, ...res };
-  }
+  const lockMetadataChanged =
+    settings.syncRemoteLockMode !== prevRemoteMode ||
+    settings.syncOtherDevicesLockMode !== prevOtherMode;
 
   // Always surface security downgrade blocks even during silent background sync
   if (!options.silent || res.status === SYNC_STATUS.LOCK_DOWNGRADE_BLOCKED) {
     settings.syncLastError = res.errorMessage || '';
     await saveSettings(settings);
+  } else if (lockMetadataChanged) {
+    await saveSettings(settings);
+  }
+  if (lockMetadataChanged) {
+    await broadcastVaultStateChanged(false);
   }
   return { ok: false, ...res };
 }
@@ -674,6 +827,111 @@ async function triggerAutoSyncIfEnabled(settings) {
   } catch {
     // Non-blocking background sync failure
   }
+}
+
+async function bindConnectedSyncAccount(latestSettings, {
+  providerMode,
+  authMode,
+  serverUrl,
+  clientId = '',
+  credentials,
+  accountInfo,
+  allowRevokedFallback = false
+}) {
+  const prevRemoteLockMode = normalizeLockMode(latestSettings.syncRemoteLockMode);
+  const wasAuthRevoked = Boolean(latestSettings.syncAuthRevoked);
+  const authRevokedAt = Number(latestSettings.syncAuthRevokedAt) || 0;
+  const prevEmail = String(latestSettings.syncAccountEmail || '').trim().toLowerCase();
+  const prevUid = Math.max(0, Number(latestSettings.syncUserId) || 0);
+  const nextUid = Math.max(0, Number(accountInfo.userId) || 0);
+  const nextEmail = String(accountInfo.email || '').trim().toLowerCase();
+  const sameServer =
+    latestSettings.syncProviderMode === providerMode &&
+    (providerMode === 0 || latestSettings.syncServerUrl === serverUrl);
+  const sameAccount =
+    sameServer &&
+    ((nextUid > 0 && prevUid > 0 && nextUid === prevUid) ||
+      (nextEmail && prevEmail && nextEmail === prevEmail));
+
+  if (!sameAccount) {
+    latestSettings.lastHandledResetAt = 0;
+  }
+
+  latestSettings.syncEnabled = true;
+  latestSettings.syncProviderMode = providerMode;
+  latestSettings.syncAuthMode = authMode;
+  latestSettings.syncServerUrl = providerMode === 1 ? serverUrl : '';
+  latestSettings.syncOAuthClientId = providerMode === 1 && authMode === 0 ? clientId : '';
+  latestSettings.syncUserId = nextUid;
+  latestSettings.syncAccountEmail =
+    accountInfo.email || accountInfo.displayName || (authMode === 1 ? 'API Key 账户' : '已连接账户');
+
+  const scopeKey = await computeSyncResetScopeKey(latestSettings);
+  const lastHandled = await getScopedLastHandledResetAt(latestSettings, scopeKey);
+  latestSettings.lastHandledResetAt = lastHandled;
+
+  const remoteLockMode = normalizeLockMode(accountInfo.lockMode);
+  const remoteResetAt = Math.max(0, Number(accountInfo.lockResetAt) || 0);
+  const localSetAt = Math.max(0, Number(latestSettings.localLockSetAt) || 0);
+
+  const matchedReset = shouldApplyRemoteLockReset({
+    remoteLockMode,
+    remoteLockResetAt: remoteResetAt,
+    lastHandledResetAt: lastHandled,
+    localLockSetAt: localSetAt
+  });
+
+  const revokedSameAccountReset =
+    allowRevokedFallback &&
+    wasAuthRevoked &&
+    sameAccount &&
+    prevRemoteLockMode !== 'none' &&
+    remoteLockMode === 'none' &&
+    localSetAt <= authRevokedAt;
+
+  if (matchedReset || revokedSameAccountReset) {
+    const vault = await loadVault(latestSettings);
+    const wasLockedLocally = await applyRemoteLockResetLocally(latestSettings, credentials, {
+      accounts: vault.accounts,
+      tombstones: vault.tombstones,
+      resetAt: remoteResetAt,
+      scopeKey,
+      persistVault: true
+    });
+    latestSettings.syncLastRevision = accountInfo.revision || 0;
+    latestSettings.syncLastError = '';
+    await saveSettings(latestSettings);
+
+    const syncRes = await runSyncInternal(latestSettings, { allowDowngrade: true });
+    if (syncRes.ok) {
+      syncRes.lockResetTriggered = Boolean(syncRes.lockResetTriggered || wasLockedLocally);
+      syncRes.lockResetNotice = Boolean(syncRes.lockResetNotice || wasLockedLocally);
+    }
+    if (wasLockedLocally) {
+      await broadcastVaultStateChanged(false, { lockResetNotice: true });
+    }
+    return {
+      ok: true,
+      accountInfo,
+      syncResult: syncRes,
+      lockResetTriggered: wasLockedLocally
+    };
+  }
+
+  latestSettings.syncRemoteLockMode =
+    sameAccount && lockModeRank(prevRemoteLockMode) > lockModeRank(remoteLockMode)
+      ? prevRemoteLockMode
+      : remoteLockMode;
+  latestSettings.syncOtherDevicesLockMode = accountInfo.otherDevicesLockMode;
+  latestSettings.syncLastRevision = accountInfo.revision || 0;
+  latestSettings.syncAuthRevoked = false;
+  latestSettings.syncAuthRevokedAt = 0;
+  latestSettings.syncLastError = '';
+  await saveSyncCredentials(credentials, latestSettings);
+  await saveSettings(latestSettings);
+
+  const syncRes = await runSyncInternal(latestSettings);
+  return { ok: true, accountInfo, syncResult: syncRes };
 }
 
 // ============================================================================
@@ -1249,8 +1507,117 @@ async function handleExtensionUiMessage(message) {
         // Migrate legacy device_aes sync credentials into App-Lock .lanp encryption on unlock
         await loadSyncCredentials(settings);
         await broadcastVaultStateChanged(false);
+        if (settings.syncEnabled && settings.syncAutoEnabled) {
+          void withVaultMutex(async () => {
+            const latest = await loadSettings();
+            if (!latest.syncEnabled || !latest.syncAutoEnabled) return;
+            if (await isVaultLocked(latest)) return;
+            await runSyncInternal(latest, { silent: true });
+          });
+        }
         return { ok: true };
       });
+
+    case 'UNLOCK_VIA_OAUTH_RESET': {
+      const settings = await loadSettings();
+      if (!settings.lockEnabled || !settings.passwordHashHex) {
+        return { ok: true, alreadyUnlocked: true };
+      }
+      if ((settings.syncAuthMode ?? 0) !== 0) {
+        return { ok: false, error: '当前同步模式为 API Key，请解锁后在同步设置中重新连接' };
+      }
+      if (!settings.syncEnabled && !settings.syncAuthRevoked && !settings.syncAccountEmail) {
+        return { ok: false, error: '尚未绑定云同步账号，无法通过云端重置解锁' };
+      }
+
+      const providerMode = Number(settings.syncProviderMode) === 1 ? 1 : 0;
+      const serverUrl =
+        providerMode === 0 ? SYNC_CONFIG.OFFICIAL_SERVER_URL : String(settings.syncServerUrl || '').trim();
+      const clientId =
+        providerMode === 0
+          ? SYNC_CONFIG.OFFICIAL_CLIENT_ID
+          : String(settings.syncOAuthClientId || '').trim() || SYNC_CONFIG.DEFAULT_SELF_HOSTED_CLIENT_ID;
+      const norm = normalizeServerUrl(serverUrl);
+      if (!norm.ok) return { ok: false, error: norm.error };
+
+      const hasPerm = await chrome.permissions.contains({ origins: [norm.originPattern] });
+      if (!hasPerm) {
+        return { ok: false, error: `缺少访问 ${norm.origin} 的网络权限` };
+      }
+
+      const loginRes = await runWebOAuthLogin({
+        serverBaseUrl: norm.url,
+        clientId,
+        deviceId: settings.syncDeviceId
+      });
+      if (loginRes.status !== SYNC_STATUS.OK) {
+        return { ok: false, status: loginRes.status, error: loginRes.errorMessage };
+      }
+
+      return withVaultMutex(async () => {
+        const latestSettings = await loadSettings();
+        if (!latestSettings.lockEnabled || !latestSettings.passwordHashHex) {
+          return { ok: true, alreadyUnlocked: true };
+        }
+
+        const prevUid = Math.max(0, Number(latestSettings.syncUserId) || 0);
+        const nextUid = Math.max(0, Number(loginRes.accountInfo.userId) || 0);
+        const prevEmail = String(latestSettings.syncAccountEmail || '').trim().toLowerCase();
+        const nextEmail = String(loginRes.accountInfo.email || '').trim().toLowerCase();
+        if (
+          (prevUid > 0 && nextUid > 0 && prevUid !== nextUid) ||
+          (prevEmail.includes('@') && nextEmail && prevEmail !== nextEmail)
+        ) {
+          return { ok: false, error: '登录的云账号与当前扩展绑定的同步账号不一致，已拒绝解锁' };
+        }
+
+        latestSettings.syncEnabled = true;
+        latestSettings.syncProviderMode = providerMode;
+        latestSettings.syncAuthMode = 0;
+        latestSettings.syncServerUrl = providerMode === 1 ? norm.url : '';
+        latestSettings.syncOAuthClientId = providerMode === 1 ? clientId : '';
+        latestSettings.syncUserId = nextUid;
+        if (loginRes.accountInfo.email || loginRes.accountInfo.displayName) {
+          latestSettings.syncAccountEmail =
+            loginRes.accountInfo.email || loginRes.accountInfo.displayName;
+        }
+
+        const scopeKey = await computeSyncResetScopeKey(latestSettings);
+        const lastHandled = await getScopedLastHandledResetAt(latestSettings, scopeKey);
+        const remoteLockMode = normalizeLockMode(loginRes.accountInfo.lockMode);
+        const remoteResetAt = Math.max(0, Number(loginRes.accountInfo.lockResetAt) || 0);
+        const localSetAt = Math.max(0, Number(latestSettings.localLockSetAt) || 0);
+
+        const matched = shouldApplyRemoteLockReset({
+          remoteLockMode,
+          remoteLockResetAt: remoteResetAt,
+          lastHandledResetAt: lastHandled,
+          localLockSetAt: localSetAt
+        });
+        if (!matched) {
+          return {
+            ok: false,
+            error: '云端尚未完成安全重置（应用锁仍有效），请先在网页端完成 /forget 重置后再试'
+          };
+        }
+
+        await chrome.storage.local.remove([STORAGE_KEYS.VAULT_ENC, STORAGE_KEYS.SYNC_CRED_ENC]);
+        await applyRemoteLockResetLocally(latestSettings, loginRes.credentials, {
+          accounts: [],
+          tombstones: [],
+          resetAt: remoteResetAt,
+          scopeKey,
+          persistVault: true
+        });
+        latestSettings.syncLastRevision = 0;
+        latestSettings.syncLastError = '';
+        await saveSettings(latestSettings);
+
+        const syncResult = await runSyncInternal(latestSettings, { allowDowngrade: true });
+        await broadcastVaultStateChanged(false, { lockResetNotice: true });
+        return { ok: true, lockResetTriggered: true, lockResetNotice: true, syncResult };
+      });
+    }
 
     case 'LOCK_VAULT':
       return withVaultMutex(async () => {
@@ -1586,6 +1953,7 @@ async function handleExtensionUiMessage(message) {
         settings.passwordSaltHex = saltHex;
         settings.passwordHashHex = hashHex;
         settings.passwordKdfIterations = iterations;
+        settings.localLockSetAt = nowUnixSeconds();
 
         await purgeLegacyDiskPbkdf2Keys();
         await chrome.storage.session.set({
@@ -1645,6 +2013,7 @@ async function handleExtensionUiMessage(message) {
         settings.passwordSaltHex = saltHex;
         settings.passwordHashHex = hashHex;
         settings.passwordKdfIterations = iterations;
+        settings.localLockSetAt = nowUnixSeconds();
         await chrome.storage.session.set({
           [SESSION_KEYS.APP_SECRET]: newPassword,
           [SESSION_KEYS.LAST_ACTIVITY]: Date.now()
@@ -1699,6 +2068,7 @@ async function handleExtensionUiMessage(message) {
         settings.passwordSaltHex = '';
         settings.passwordHashHex = '';
         settings.passwordKdfIterations = APP_LOCK_KDF_ITERATIONS;
+        settings.localLockSetAt = 0;
 
         await chrome.storage.session.clear();
         await purgeLegacyDiskPbkdf2Keys();
@@ -1727,23 +2097,30 @@ async function handleExtensionUiMessage(message) {
               deviceId: settings.syncDeviceId,
               requestVaultKey: true
             });
-            if (v.credUpdated) await saveSyncCredentials(cred, settings);
-            if (v.status === SYNC_STATUS.OK) {
-              settings.syncOtherDevicesLockMode = v.otherDevicesLockMode;
-              await saveSettings(settings);
-              if (v.otherDevicesLockMode === 'none' && v.vaultKey) {
-                syncResult = await runSyncInternal(settings, {
-                  forcePush: true,
-                  allowDowngrade: true,
-                  overrideDecryptKey: oldAppKey,
-                  overrideEncryptKey: v.vaultKey
-                });
-                if (syncResult.ok) {
-                  await chrome.storage.session.remove(SESSION_KEYS.SYNC_SECRET);
+            if (v.status === SYNC_STATUS.AUTH_FAILED && v.httpStatus === 401 && settings.syncAuthMode === 0) {
+              await handleRevokedOAuthError(settings);
+            } else {
+              if (v.credUpdated) await saveSyncCredentials(cred, settings);
+              if (v.status === SYNC_STATUS.OK) {
+                if (v.lockResetAt > 0) {
+                  await setScopedLastHandledResetAt(settings, v.lockResetAt);
                 }
-              } else if (settings.syncRemoteLockMode === 'password') {
-                // Keep sync password in RAM-only session storage for this browser session (never on disk)
-                await chrome.storage.session.set({ [SESSION_KEYS.SYNC_SECRET]: password });
+                settings.syncOtherDevicesLockMode = v.otherDevicesLockMode;
+                await saveSettings(settings);
+                if (v.otherDevicesLockMode === 'none' && v.vaultKey) {
+                  syncResult = await runSyncInternal(settings, {
+                    forcePush: true,
+                    allowDowngrade: true,
+                    overrideDecryptKey: v.lockMode === 'none' ? null : oldAppKey,
+                    overrideEncryptKey: v.vaultKey
+                  });
+                  if (syncResult.ok) {
+                    await chrome.storage.session.remove(SESSION_KEYS.SYNC_SECRET);
+                  }
+                } else if (settings.syncRemoteLockMode === 'password') {
+                  // Keep sync password in RAM-only session storage for this browser session (never on disk)
+                  await chrome.storage.session.set({ [SESSION_KEYS.SYNC_SECRET]: password });
+                }
               }
             }
           }
@@ -1787,22 +2164,15 @@ async function handleExtensionUiMessage(message) {
       return withVaultMutex(async () => {
         const latestSettings = await loadSettings();
         if (await isVaultLocked(latestSettings)) return { ok: false, error: 'VAULT_LOCKED' };
-        await saveSyncCredentials(loginRes.credentials, latestSettings);
-        latestSettings.syncEnabled = true;
-        latestSettings.syncProviderMode = providerMode;
-        latestSettings.syncAuthMode = 0;
-        latestSettings.syncServerUrl = providerMode === 1 ? norm.url : '';
-        latestSettings.syncOAuthClientId = providerMode === 1 ? clientId : '';
-        latestSettings.syncAccountEmail =
-          loginRes.accountInfo.email || loginRes.accountInfo.displayName || '已连接账户';
-        latestSettings.syncRemoteLockMode = loginRes.accountInfo.lockMode;
-        latestSettings.syncOtherDevicesLockMode = loginRes.accountInfo.otherDevicesLockMode;
-        latestSettings.syncLastRevision = loginRes.accountInfo.revision || 0;
-        latestSettings.syncLastError = '';
-        await saveSettings(latestSettings);
-
-        const syncRes = await runSyncInternal(latestSettings);
-        return { ok: true, accountInfo: loginRes.accountInfo, syncResult: syncRes };
+        return bindConnectedSyncAccount(latestSettings, {
+          providerMode,
+          authMode: 0,
+          serverUrl: norm.url,
+          clientId,
+          credentials: loginRes.credentials,
+          accountInfo: loginRes.accountInfo,
+          allowRevokedFallback: true
+        });
       });
     }
 
@@ -1827,20 +2197,14 @@ async function handleExtensionUiMessage(message) {
           return { ok: false, status: v.status, error: v.errorMessage };
         }
 
-        await saveSyncCredentials(cred, settings);
-        settings.syncEnabled = true;
-        settings.syncProviderMode = 1;
-        settings.syncAuthMode = 1;
-        settings.syncServerUrl = norm.url;
-        settings.syncAccountEmail = v.email || v.displayName || 'API Key 账户';
-        settings.syncRemoteLockMode = v.lockMode;
-        settings.syncOtherDevicesLockMode = v.otherDevicesLockMode;
-        settings.syncLastRevision = v.revision || 0;
-        settings.syncLastError = '';
-        await saveSettings(settings);
-
-        const syncRes = await runSyncInternal(settings);
-        return { ok: true, accountInfo: v, syncResult: syncRes };
+        return bindConnectedSyncAccount(settings, {
+          providerMode: 1,
+          authMode: 1,
+          serverUrl: norm.url,
+          credentials: cred,
+          accountInfo: v,
+          allowRevokedFallback: false
+        });
       });
 
     case 'SYNC_NOW':
@@ -1865,7 +2229,7 @@ async function handleExtensionUiMessage(message) {
           overrideDecryptKey: pbkdf2Key,
           overrideEncryptKey: pbkdf2Key
         });
-        if (syncRes.ok) {
+        if (syncRes.ok && !syncRes.lockResetTriggered && syncRes.remoteLockMode !== 'none') {
           // Cache strictly in RAM-only chrome.storage.session (cleared on lock & browser exit, never written to disk)
           await chrome.storage.session.set({ [SESSION_KEYS.SYNC_SECRET]: password });
         }
@@ -1897,7 +2261,7 @@ async function handleExtensionUiMessage(message) {
           overrideDecryptKey: oldKey,
           overrideEncryptKey: newKey
         });
-        if (syncRes.ok) {
+        if (syncRes.ok && !syncRes.lockResetTriggered && syncRes.remoteLockMode === 'sync_password') {
           await chrome.storage.session.set({ [SESSION_KEYS.SYNC_SECRET]: newPassword });
         }
         return syncRes;
@@ -1936,12 +2300,16 @@ async function handleExtensionUiMessage(message) {
 
         await clearSyncCredentials();
         settings.syncEnabled = false;
+        settings.syncUserId = 0;
         settings.syncAccountEmail = '';
         settings.syncRemoteLockMode = 'none';
         settings.syncOtherDevicesLockMode = 'none';
         settings.syncLastRevision = 0;
         settings.syncLastTime = 0;
         settings.syncLastError = '';
+        settings.lastHandledResetAt = 0;
+        settings.syncAuthRevoked = false;
+        settings.syncAuthRevokedAt = 0;
         await saveSettings(settings);
         return { ok: true };
       });

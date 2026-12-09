@@ -27,7 +27,7 @@ import {
   rankAccountsForUrl
 } from '../lib/providers-domains.js';
 import { decodeQrFromFile, decodeQrFromImageSrc } from '../lib/qr-decode.js';
-import { normalizeServerUrl, SYNC_CONFIG, SYNC_STATUS } from '../lib/sync.js';
+import { buildForgetUrl, normalizeServerUrl, SYNC_CONFIG, SYNC_STATUS } from '../lib/sync.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const urlParams = new URLSearchParams(window.location.search);
@@ -73,6 +73,8 @@ const els = {
   unlockForm: document.getElementById('unlockForm'),
   unlockPassword: document.getElementById('unlockPassword'),
   unlockError: document.getElementById('unlockError'),
+  btnForgetUnlock: document.getElementById('btnForgetUnlock'),
+  btnRecoveryOAuthUnlock: document.getElementById('btnRecoveryOAuthUnlock'),
   viewVault: document.getElementById('viewVault'),
   vaultHeading: document.getElementById('vaultHeading'),
   btnAddManual: document.getElementById('btnAddManual'),
@@ -190,6 +192,44 @@ function lockModeLabel(mode) {
   return '无';
 }
 
+async function openForgetPage(focus = 'sync', explicitBaseUrl = null) {
+  let baseUrl = explicitBaseUrl;
+  if (!baseUrl) {
+    if ((ui.settings?.syncProviderMode ?? 0) === 1 && ui.settings?.syncServerUrl) {
+      const norm = normalizeServerUrl(ui.settings.syncServerUrl);
+      baseUrl = norm.ok ? norm.url : SYNC_CONFIG.OFFICIAL_SERVER_URL;
+    } else {
+      baseUrl = SYNC_CONFIG.OFFICIAL_SERVER_URL;
+    }
+  }
+  const targetUrl = buildForgetUrl(baseUrl, focus);
+  try {
+    const normalWins = await chrome.windows.getAll({ windowTypes: ['normal'] });
+    const targetWin = normalWins.find((w) => w.focused) || normalWins[0];
+    if (targetWin?.id) {
+      await chrome.tabs.create({ windowId: targetWin.id, url: targetUrl, active: true });
+      await chrome.windows.update(targetWin.id, { focused: true });
+    } else {
+      await chrome.tabs.create({ url: targetUrl, active: true });
+    }
+  } catch {
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  }
+}
+
+function createForgetLinkRow(labelText = '忘记密码 / 重置全平台应用锁', focus = 'sync', getBaseUrlFn = null) {
+  const row = el('div', 'forget-link-row');
+  const btn = el('button', 'link-btn', labelText);
+  btn.type = 'button';
+  btn.addEventListener('click', async () => {
+    const resolvedUrl = getBaseUrlFn ? getBaseUrlFn() : null;
+    if (getBaseUrlFn && resolvedUrl === null) return;
+    await openForgetPage(focus, resolvedUrl);
+  });
+  row.appendChild(btn);
+  return row;
+}
+
 // ============================================================================
 // Modal Management
 // ============================================================================
@@ -245,6 +285,10 @@ async function reloadState() {
     ui.syncClientIdDraft = ui.settings.syncOAuthClientId || '';
   }
 
+  if (ui.effectiveLockMode === 'none' || !ui.settings?.syncEnabled || !ui.hasSyncAuth) {
+    ui.syncNeedVerifyMode = null;
+  }
+
   applyTheme();
   updateChromeControls();
   renderCurrentView();
@@ -278,6 +322,13 @@ function updateChromeControls() {
   els.searchWrap.classList.toggle('hidden', ui.locked);
   els.btnPrivacy.classList.toggle('hidden', ui.locked);
   els.btnScanQr.classList.toggle('hidden', ui.locked);
+
+  const canOAuthRecover = Boolean(
+    ui.locked &&
+      (ui.settings?.syncAuthMode ?? 0) === 0 &&
+      (ui.settings?.syncEnabled || ui.settings?.syncAuthRevoked || ui.settings?.syncAccountEmail)
+  );
+  els.btnRecoveryOAuthUnlock.classList.toggle('hidden', !canOAuthRecover);
 }
 
 function setActiveTab(tab) {
@@ -827,6 +878,7 @@ function renderSyncView() {
     pwInput.placeholder = isSyncPw ? '同步密码' : '应用锁密码';
     pwInput.required = true;
     form.appendChild(pwInput);
+    form.appendChild(createForgetLinkRow('忘记密码 / 重置全平台应用锁', 'sync'));
 
     const errBox = el('div', 'field-error hidden');
     form.appendChild(errBox);
@@ -845,7 +897,11 @@ function renderSyncView() {
       verifyBtn.textContent = '验证并同步';
       if (res?.ok) {
         ui.syncNeedVerifyMode = null;
-        showToast('同步完成');
+        showToast(
+          res.lockResetNotice || res.lockResetTriggered
+            ? '已在其他端重置安全设置，全平台应用锁已关闭'
+            : '同步完成'
+        );
         await reloadState();
       } else {
         errBox.textContent = res?.errorMessage || res?.error || '验证失败';
@@ -872,6 +928,10 @@ function renderSyncView() {
 function renderSyncDisconnected(container) {
   const card = el('div', 'fluent-card stack-gap');
   card.appendChild(el('div', 'card-title', '连接云同步'));
+
+  if (ui.settings?.syncLastError) {
+    card.appendChild(el('div', 'field-error', ui.settings.syncLastError));
+  }
 
   // Official vs Self-Hosted switcher
   const seg = el('div', 'segmented');
@@ -917,6 +977,7 @@ function renderSyncDisconnected(container) {
     });
     card.appendChild(errBox);
     card.appendChild(loginBtn);
+    card.appendChild(createForgetLinkRow('忘记密码？', 'account', () => SYNC_CONFIG.OFFICIAL_SERVER_URL));
   } else {
     // Self-hosted configuration
     const urlGroup = el('div', 'field-group');
@@ -1041,6 +1102,20 @@ function renderSyncDisconnected(container) {
     });
 
     card.appendChild(connectBtn);
+    if (ui.syncAuthDraft === 0) {
+      card.appendChild(
+        createForgetLinkRow('忘记密码？', 'account', () => {
+          const norm = normalizeServerUrl(urlInput.value);
+          if (!norm.ok) {
+            errBox.textContent = norm.error;
+            errBox.classList.remove('hidden');
+            return null;
+          }
+          errBox.classList.add('hidden');
+          return norm.url;
+        })
+      );
+    }
   }
 
   container.appendChild(card);
@@ -1053,7 +1128,11 @@ async function handleSyncOutcome(syncRes, successPrefix = '云同步已完成') 
   }
   if (syncRes.ok) {
     ui.syncNeedVerifyMode = null;
-    showToast(syncRes.pushedToCloud ? `${successPrefix}（已推送更新）` : successPrefix);
+    if (syncRes.lockResetNotice) {
+      showToast('已在其他端重置安全设置，全平台应用锁已关闭');
+    } else {
+      showToast(syncRes.pushedToCloud ? `${successPrefix}（已推送更新）` : successPrefix);
+    }
     await reloadState();
     return;
   }
@@ -1093,6 +1172,7 @@ function openChangeSyncPasswordModal() {
     const err = el('div', 'field-error hidden');
 
     form.appendChild(oldInput);
+    form.appendChild(createForgetLinkRow('忘记密码 / 重置全平台应用锁', 'sync'));
     form.appendChild(newInput);
     form.appendChild(confirmInput);
     form.appendChild(err);
@@ -1134,7 +1214,11 @@ function openChangeSyncPasswordModal() {
       submit.disabled = false;
       if (res?.ok) {
         closeModal();
-        showToast('同步密码已更新并重新加密云端数据');
+        showToast(
+          res.lockResetNotice || res.lockResetTriggered
+            ? '已在其他端重置安全设置，全平台应用锁已关闭'
+            : '同步密码已更新并重新加密云端数据'
+        );
         await reloadState();
       } else {
         err.textContent = res?.errorMessage || res?.error || '修改失败';
@@ -1804,6 +1888,7 @@ function openChangeAppLockModal() {
     confP.required = true;
     const err = el('div', 'field-error hidden');
     form.appendChild(oldP);
+    form.appendChild(createForgetLinkRow('忘记密码 / 重置全平台应用锁', 'sync'));
     form.appendChild(newP);
     form.appendChild(confP);
     form.appendChild(err);
@@ -1835,7 +1920,11 @@ function openChangeAppLockModal() {
       ok.disabled = false;
       if (res?.ok) {
         closeModal();
-        showToast('应用锁密码已更新');
+        showToast(
+          res.syncResult?.lockResetNotice || res.syncResult?.lockResetTriggered
+            ? '已在其他端重置安全设置，全平台应用锁已关闭'
+            : '应用锁密码已更新'
+        );
         await reloadState();
       } else {
         err.textContent = res?.error || '修改失败';
@@ -1855,6 +1944,7 @@ function openDisableAppLockModal() {
     pw.required = true;
     const err = el('div', 'field-error hidden');
     form.appendChild(pw);
+    form.appendChild(createForgetLinkRow('忘记密码 / 重置全平台应用锁', 'sync'));
     form.appendChild(err);
 
     const foot = el('div', 'modal-footer');
@@ -1897,6 +1987,7 @@ function openExportLanpModal() {
       appPwInput.placeholder = '当前应用锁密码（验证身份）';
       appPwInput.required = true;
       form.appendChild(appPwInput);
+      form.appendChild(createForgetLinkRow('忘记密码 / 重置全平台应用锁', 'sync'));
     }
     const p1 = el('input', 'fluent-input');
     p1.type = 'password';
@@ -1976,6 +2067,7 @@ function openImportLanpPasswordModal(b64Data, fileName) {
     pw.required = true;
     const err = el('div', 'field-error hidden');
     form.appendChild(pw);
+    form.appendChild(createForgetLinkRow('忘记密码 / 重置全平台应用锁', 'sync'));
     form.appendChild(err);
 
     const foot = el('div', 'modal-footer');
@@ -2143,6 +2235,55 @@ function bindGlobalEvents() {
     }
   });
 
+  // Forget password / reset all-platform app lock from Lock Screen
+  els.btnForgetUnlock.addEventListener('click', async () => {
+    await openForgetPage('sync');
+  });
+
+  // OAuth re-auth unlock after user completed /forget on web (synchronously requests host permission if self-hosted)
+  els.btnRecoveryOAuthUnlock.addEventListener('click', () => {
+    els.unlockError.classList.add('hidden');
+    const isSelfHosted = (ui.settings?.syncProviderMode ?? 0) === 1;
+    let permPromise = null;
+    if (isSelfHosted) {
+      const norm = normalizeServerUrl(ui.settings?.syncServerUrl || '');
+      if (!norm.ok || !norm.originPattern.startsWith('https://')) {
+        els.unlockError.textContent = norm.ok ? '自部署服务器必须为 HTTPS 地址' : norm.error;
+        els.unlockError.classList.remove('hidden');
+        return;
+      }
+      permPromise = chrome.permissions.request({ origins: [norm.originPattern] });
+    }
+    (async () => {
+      els.btnRecoveryOAuthUnlock.disabled = true;
+      els.btnRecoveryOAuthUnlock.textContent = '正在验证云端重置…';
+      try {
+        if (permPromise) {
+          const granted = await permPromise;
+          if (!granted) {
+            els.unlockError.textContent = '未授予同步服务器网络权限';
+            els.unlockError.classList.remove('hidden');
+            return;
+          }
+        }
+        const res = await rpc({ type: 'UNLOCK_VIA_OAUTH_RESET' });
+        if (res?.ok) {
+          showToast('已在其他端重置安全设置，全平台应用锁已关闭');
+          await reloadState();
+        } else {
+          els.unlockError.textContent = res?.error || '未能通过云端重置解锁';
+          els.unlockError.classList.remove('hidden');
+        }
+      } catch (err) {
+        els.unlockError.textContent = err?.message || '验证发生异常';
+        els.unlockError.classList.remove('hidden');
+      } finally {
+        els.btnRecoveryOAuthUnlock.disabled = false;
+        els.btnRecoveryOAuthUnlock.textContent = '已完成网页重置？重新登录同步并解锁';
+      }
+    })();
+  });
+
   // File input: Import .lanp
   els.fileImportLanp.addEventListener('change', async () => {
     const file = els.fileImportLanp.files?.[0];
@@ -2221,6 +2362,11 @@ function bindGlobalEvents() {
   chrome.runtime.onMessage.addListener((msg, sender) => {
     if (sender?.id !== chrome.runtime.id || sender?.tab) return false;
     if (msg?.type === 'VAULT_STATE_CHANGED') {
+      if (msg.lockResetNotice) {
+        ui.syncNeedVerifyMode = null;
+        closeModal();
+        showToast('已在其他端重置安全设置，全平台应用锁已关闭');
+      }
       reloadState();
     }
     return false;
