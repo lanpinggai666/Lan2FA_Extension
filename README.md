@@ -1,8 +1,8 @@
 <div align="center">
-  <img src="icons/icon-128.png" width="96" height="96" alt="Lan2FA Logo" />
+  <img src="assets/logo.svg" width="96" height="96" alt="Lan2FA Logo" />
 
 
-# Lan2FA_Web
+# Lan2FA_Extension
 
 
   一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Browser多端同步，支持自部署同步服务。
